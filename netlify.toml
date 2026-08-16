@@ -1,0 +1,33 @@
+[build]
+  command = "npm run build"
+  publish = ".output/public"
+
+# Security headers. X-Frame-Options / frame-ancestors, X-Content-Type-Options,
+# Referrer-Policy and Permissions-Policy are all safe additions that don't
+# touch app behavior — added directly, enforced.
+#
+# Content-Security-Policy is shipped in REPORT-ONLY mode on purpose: this repo
+# uses TanStack Start SSR, which injects its own hydration script into the
+# HTML at build time, and I can't produce/inspect that actual built HTML from
+# here to confirm whether it needs 'unsafe-inline' or a nonce on script-src.
+# Shipping an enforcing CSP without checking that first risks silently
+# breaking login/hydration in production — exactly what was asked not to do.
+# Report-Only changes nothing for users; it only logs would-be violations to
+# the browser console (and to report-uri, if you add one) so you can verify
+# nothing legitimate gets blocked before switching it to enforcing. See the
+# reply for the exact steps to promote it once you've checked the console.
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    Content-Security-Policy-Report-Only = "default-src 'self'; connect-src 'self' https://ffrdovddrkesvputxbyt.supabase.co wss://ffrdovddrkesvputxbyt.supabase.co; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+
+# Service worker must never be cached long-term, or an old sw.js can keep
+# serving a stale app shell after you deploy a fix.
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cache-Control = "no-cache"

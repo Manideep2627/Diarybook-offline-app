@@ -1,0 +1,1 @@
+ALTER TABLE public.business_settings ADD COLUMN IF NOT EXISTS default_selling_price numeric NOT NULL DEFAULT 100;
