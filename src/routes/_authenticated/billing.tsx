@@ -28,6 +28,7 @@ import autoTable from "jspdf-autotable";
 const customers_repo = repo<Customer>("customers");
 const bills_repo = repo<MonthlyBill>("monthly_bills");
 const payments_repo = repo<Payment>("payments");
+const dues_repo = repo<CustomerDue>("customer_dues");
 
 function toLastOfMonth(iso: string) {
   const [y, m] = iso.split("-").map(Number);
@@ -121,17 +122,18 @@ function BillingPage() {
       // balance — e.g. an old pre-software due, or anything the owner wants
       // to add outside the normal bill cycle. previous_due for each customer
       // is the prior bill's remaining balance PLUS whatever is currently
-      // sitting in their customer_dues row, added fresh every time "Generate
-      // bills" runs (never reset from here).
+      // sitting in their customer_dues row.
       //
-      // NOTE: because this whole block recomputes previous_due from scratch
-      // every run, and customer_dues is intentionally NOT cleared after
-      // being folded in (owner's choice — cleared manually, whenever that
-      // happens), the same manual due amount will keep being added again on
-      // every later month until the owner zeroes it out on the dues page.
-      // That's expected here, not a bug: the previous month's bill total
-      // already carries the old due forward too, so until it's manually
-      // cleared it is, by design, counted in both places at once.
+      // A manual due is folded in ONCE: the first time a bill is generated
+      // for a customer with a nonzero customer_dues amount, that amount is
+      // added into previous_due and the customer_dues row is immediately
+      // zeroed out below (see "fold manual due in exactly once"). From then
+      // on, every later month's bill total already carries that amount
+      // forward on its own via priorBillRemaining, so it must NOT be added
+      // again from customer_dues — that was double-counting the same due
+      // every month it stayed nonzero. existingManualPortion (below) is what
+      // preserves the already-folded amount across regenerates even after
+      // customer_dues reads 0.
       const dueOwnerId = await getOwnerId();
       const allDues = dueOwnerId
         ? (await getDB().customer_dues.where("owner_id").equals(dueOwnerId).toArray()).filter(
@@ -139,7 +141,11 @@ function BillingPage() {
           )
         : [];
       const manualDueByCustomer = new Map<string, number>();
-      allDues.forEach((d: CustomerDue) => manualDueByCustomer.set(d.customer_id, Number(d.amount)));
+      const dueRowByCustomer = new Map<string, CustomerDue>();
+      allDues.forEach((d: CustomerDue) => {
+        manualDueByCustomer.set(d.customer_id, Number(d.amount));
+        dueRowByCustomer.set(d.customer_id, d);
+      });
 
       for (const c of customers) {
         // Bills are additive to the customer's ledger, but paid_amount is
@@ -196,6 +202,14 @@ function BillingPage() {
         } else {
           await bills_repo.create(payload);
         }
+
+        // Fold manual due in exactly once: as soon as it's been added into
+        // this bill's previous_due, zero it out so "Generate bills" never
+        // adds the same manual due again for a future month.
+        if (manualDueNow > 0) {
+          const dueRow = dueRowByCustomer.get(c.id)!;
+          await dues_repo.update(dueRow.id, { amount: 0 });
+        }
       }
     },
     onSuccess: () => { toast.success("Bills generated"); invalidateAllAppData(qc); },
@@ -228,14 +242,13 @@ function BillingPage() {
         ? Number(mostRecentPrior.total_amount) - Number(mostRecentPrior.paid_amount)
         : 0;
 
-      // Same manual-dues rule as "Generate bills": add whatever's currently
-      // in this customer's customer_dues row, on top of the prior bill's
-      // remaining balance — and same stickiness fix: if a manual due was
-      // already folded into this bill's previous_due earlier (from a prior
-      // recalc, or from the Dues page absorbing it directly), it must not
-      // be dropped just because customer_dues now reads 0. `bill` here is
-      // always the existing row being recalculated, so use its own
-      // previous_due as the floor for the manual portion.
+      // Same manual-dues rule as "Generate bills": a nonzero customer_dues
+      // amount is folded into previous_due once, then zeroed out below so it
+      // never gets re-added on a later month. If it was already folded in
+      // earlier (from a prior recalc, or from the Dues page absorbing it
+      // directly) and customer_dues now reads 0, it must not be dropped —
+      // `bill` here is always the existing row being recalculated, so use
+      // its own previous_due as the floor for the manual portion.
       const dueOwnerId = await getOwnerId();
       const dueRow = dueOwnerId
         ? await getDB()
@@ -272,6 +285,11 @@ function BillingPage() {
         status: result.status,
         generated_at: new Date().toISOString(),
       });
+
+      // Fold manual due in exactly once — same as "Generate bills".
+      if (manualDueNow > 0 && dueRow) {
+        await dues_repo.update(dueRow.id, { amount: 0 });
+      }
     },
     onSuccess: () => { toast.success("Bill recalculated"); invalidateAllAppData(qc); },
     onError: (e: any) => toast.error(e.message),
