@@ -174,7 +174,7 @@ function DeliveryPage() {
                   <div className="flex gap-2">
                     <Input
                       type="number"
-                      step="0.1"
+                      step="0.25"
                       min="0"
                       value={qtyInput}
                       placeholder={String(customer?.default_quantity ?? "")}

@@ -180,7 +180,7 @@ export function CustomerDialog({
       name: String(fd.get("name")).trim(),
       phone: String(fd.get("phone") ?? "").trim() || null,
       address: String(fd.get("address") ?? "").trim() || null,
-      milk_type: String(fd.get("milk_type") ?? "cow") as any,
+      milk_type: String(fd.get("milk_type") ?? (editing ? editing.milk_type : "buffalo")) as any,
       default_quantity: Number(fd.get("default_quantity") ?? 0),
       price_per_liter: Number(fd.get("price_per_liter") ?? 0),
       joining_date: String(fd.get("joining_date") || todayISO()),
@@ -215,7 +215,7 @@ export function CustomerDialog({
             </div>
             <div className="space-y-1.5">
               <Label>Milk type</Label>
-              <Select name="milk_type" defaultValue={editing?.milk_type ?? "cow"}>
+              <Select name="milk_type" defaultValue={editing?.milk_type ?? "buffalo"}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="cow">Cow</SelectItem>
@@ -228,7 +228,7 @@ export function CustomerDialog({
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
               <Label>Default qty (L)</Label>
-              <Input name="default_quantity" type="number" step="0.1" min="0" required defaultValue={editing?.default_quantity ?? 1} />
+              <Input name="default_quantity" type="number" step="0.25" min="0" required defaultValue={editing?.default_quantity ?? 1} />
             </div>
             <div className="space-y-1.5">
               <Label>Price / L (₹)</Label>
