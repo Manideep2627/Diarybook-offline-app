@@ -6,9 +6,9 @@
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
-    "postbuild": "node scripts/generate-static-shell.mjs",
+    "postbuild": "node scripts/generate-static-shell.mjs && node scripts/generate-sw-manifest.mjs",
     "build:dev": "vite build --mode development",
-    "preview": "vite preview",
+    "preview": "node scripts/preview-server.mjs",
     "lint": "eslint .",
     "format": "prettier --write ."
   },

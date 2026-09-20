@@ -49,7 +49,6 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { name: "description", content: "Manage customers, milk deliveries, monthly billing, employees, suppliers and expenses for your dairy business." },
       { name: "theme-color", content: "#2f7a54" },
       { name: "apple-mobile-web-app-capable", content: "yes" },
-      { name: "apple-mobile-web-app-status-bar-style", content: "black-translucent" },
       { name: "apple-mobile-web-app-title", content: "DairyBook" },
       { property: "og:title", content: "DairyBook — Dairy Management ERP" },
       { property: "og:description", content: "All-in-one dairy business management with billing, deliveries and reports." },
@@ -83,22 +82,33 @@ function RootComponent() {
   const router = useRouter();
 
   useEffect(() => {
-    // Register service worker for PWA standalone mode — production only.
-    // Registering this against the Vite DEV server causes exactly the bug
-    // it's meant to prevent: the SW cache-first-serves JS/CSS by URL, but
-    // Vite's dev server reuses those same URLs across edits/restarts while
-    // serving different content each time (no content hashing in dev). The
-    // result is a stale cached React chunk served alongside fresh ones —
-    // "Invalid hook call... more than one copy of React in the same app."
-    if ("serviceWorker" in navigator && import.meta.env.PROD) {
-      navigator.serviceWorker
-        .register("/sw.js")
-        .then((reg) => console.log("SW registered:", reg.scope))
-        .catch((err) => console.log("SW registration failed:", err));
-    }
-    // Existing offline boot
     void bootOffline(queryClient);
   }, [queryClient]);
+
+  useEffect(() => {
+    // Only in production, and only in an actual browser/PWA context — not
+    // inside the native Capacitor shell, which already loads these files
+    // directly from disk with no network involved, so a service worker
+    // adds nothing there but a layer of WebView-specific risk. Same
+    // optional-dependency pattern bootstrap.ts already uses for
+    // @capacitor/app: try the native check, fall back to "just a browser"
+    // if the package isn't present at all.
+    if (!(import.meta.env.PROD && "serviceWorker" in navigator)) return;
+    import("@capacitor/core")
+      .then(({ Capacitor }) => {
+        if (Capacitor.isNativePlatform()) return;
+        navigator.serviceWorker.register("/sw.js").catch((err) => {
+          console.warn("[sw] registration failed", err);
+        });
+      })
+      .catch(() => {
+        // @capacitor/core isn't present at all — definitely a plain
+        // browser/PWA context.
+        navigator.serviceWorker.register("/sw.js").catch((err) => {
+          console.warn("[sw] registration failed", err);
+        });
+      });
+  }, []);
 
   useEffect(() => {
     const { data } = supabase.auth.onAuthStateChange((event) => {
