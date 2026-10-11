@@ -9,6 +9,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Badge } from "@/components/ui/badge";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { formatINR, monthKey, monthLabel, iterateMonthDates, todayISO, toLocalISO } from "@/lib/format";
 import { calculateMonthlyBill, dedupeByDate, dedupeBills } from "@/lib/billing-engine";
@@ -46,6 +47,7 @@ function BillingPage() {
   const [payOpen, setPayOpen] = useState<MonthlyBill | null>(null);
   const [detailsOpen, setDetailsOpen] = useState<MonthlyBill | null>(null);
   const [search, setSearch] = useState("");
+  const [printData, setPrintData] = useState<{ bill: MonthlyBill; details: any } | null>(null);
 
   // A device that opens Billing before it's pulled another device's
   // already-generated bills for this month would otherwise see "no bills
@@ -528,7 +530,7 @@ function BillingPage() {
                   <Button size="sm" variant="outline" onClick={() => whatsapp(b)} className="min-h-11 flex-1 sm:flex-none px-4">
                     <Send className="h-4 w-4 mr-1.5" />WhatsApp
                   </Button>
-                  <Button size="sm" variant="outline" onClick={() => { downloadPDF(b); }} className="min-h-11 flex-1 sm:flex-none px-4">
+                  <Button size="sm" variant="outline" onClick={async () => { setPrintData({ bill: b, details: await loadBillDetails(b) }); }} className="min-h-11 flex-1 sm:flex-none px-4">
                     <Printer className="h-4 w-4 mr-1.5" />Print
                   </Button>
                   <AlertDialog>
@@ -560,6 +562,13 @@ function BillingPage() {
       </PageContent>
 
       <BillDetailsDialog bill={detailsOpen} customer={detailsOpen ? custMap.get(detailsOpen.customer_id) : null} onClose={() => setDetailsOpen(null)} />
+
+      <PrintBillDialog
+        data={printData}
+        customer={printData ? custMap.get(printData.bill.customer_id) : null}
+        business={business}
+        onClose={() => setPrintData(null)}
+      />
 
       <RecordPaymentDialog
         bill={payOpen}
@@ -908,6 +917,250 @@ function BillDetailsDialog({ bill, customer, onClose }: any) {
         </div>
       </DialogContent>
     </Dialog>
+  );
+}
+
+// ───────────────────────── Printable bill (A4 / 58 mm / 80 mm) ─────────────────────────
+// Uses the saved bill row's own totals (same numbers as the Billing page) —
+// nothing is recalculated here. Paper size + detailed option only change layout.
+type PaperSize = "a4" | "58" | "80";
+const PRINT_PHONEPE = "6281785378";
+const PRINT_PAYEE = "Gopalam Suneetha";
+
+function money(n: any) {
+  return "₹" + Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function dmy(iso: string) {
+  const [y, m, d] = String(iso).slice(0, 10).split("-");
+  return `${d}/${m}/${y}`;
+}
+
+function printCss(paper: PaperSize) {
+  const page = paper === "a4" ? "A4" : `${paper}mm auto`;
+  const margin = paper === "a4" ? "10mm" : "2mm";
+  return `
+@page { size: ${page}; margin: ${margin}; }
+#bill-print-root { display: none; }
+.bill-sheet { background:#fff; color:#000; font-family: Arial, Helvetica, sans-serif; letter-spacing:normal; word-spacing:normal; text-transform:none; box-sizing:border-box; margin:0 auto; font-size:12px; line-height:1.35; padding:6mm; border:1px solid #000; width:100%; max-width:190mm; }
+.bill-sheet[data-paper="58"] { max-width:54mm; font-size:9px; padding:1.5mm; border:none; }
+.bill-sheet[data-paper="80"] { max-width:76mm; font-size:10.5px; padding:2mm; border:none; }
+.bill-sheet *, .bill-sheet *::before, .bill-sheet *::after { box-sizing:border-box; letter-spacing:normal; }
+.bill-sheet .c { text-align:center; }
+.bill-sheet .r { text-align:right; white-space:nowrap; }
+.bill-sheet .b { font-weight:700; }
+.bill-sheet .name { font-size:1.55em; font-weight:700; text-transform:uppercase; }
+.bill-sheet .title { font-weight:700; text-align:center; border-top:1px solid #000; border-bottom:1px solid #000; padding:2px 0; margin:6px 0; }
+.bill-sheet .row { display:flex; justify-content:space-between; gap:6px; }
+.bill-sheet .sep { border-top:1px solid #000; margin:6px 0; }
+.bill-sheet .dash { border-top:1px dashed #000; margin:6px 0; }
+.bill-sheet table { width:100%; border-collapse:collapse; }
+.bill-sheet th { text-align:left; border-bottom:1px solid #000; padding:2px 0; font-weight:700; }
+.bill-sheet th.r { text-align:right; }
+.bill-sheet td { padding:2px 0; vertical-align:top; }
+.bill-sheet .days { display:grid; grid-template-columns:repeat(var(--cols,2),1fr); gap:0 10px; }
+.bill-sheet .small { font-size:0.9em; }
+@media print {
+  html, body { background:#fff !important; margin:0 !important; padding:0 !important; height:auto !important; overflow:visible !important; }
+  body > *:not(#bill-print-root) { display:none !important; }
+  #bill-print-root { display:block !important; }
+  .bill-sheet { max-width:none; margin:0; }
+  .bill-sheet .keep { break-inside:avoid; }
+}`;
+}
+
+function BillSheet({ bill, customer, business, details, paper, detailed }: any) {
+  const { dq, hols, prods, pays } = details;
+  const defaultQ = Number(customer?.default_quantity ?? 0);
+  const rate = Number(customer?.price_per_liter ?? 0);
+  const remaining = Number(bill.total_amount) - Number(bill.paid_amount);
+  const prevDue = Number(bill.previous_due ?? 0);
+  const billNo = `${String(bill.bill_month).slice(0, 7).replace("-", "")}-${String(bill.id).replace(/-/g, "").slice(-5).toUpperCase()}`;
+  const billDate = bill.generated_at ? dmy(String(bill.generated_at).slice(0, 10)) : dmy(todayISO());
+  const address = (customer as any)?.address;
+
+  const extra = (dq as any[]).filter((r) => Number(r.quantity) > defaultQ);
+  const reduced = (dq as any[]).filter((r) => Number(r.quantity) < defaultQ);
+  const dd = (iso: string) => iso.slice(8);
+
+  const days = useMemo(() => {
+    if (!detailed) return [];
+    const [y, m] = String(bill.bill_month).split("-").map(Number);
+    const n = new Date(y, m, 0).getDate();
+    const qtyBy = new Map<string, number>((dq as any[]).map((r) => [r.entry_date, Number(r.quantity)]));
+    const hol = new Set((hols as any[]).map((h) => h.holiday_date));
+    const out: { label: string; text: string }[] = [];
+    for (let d = 1; d <= n; d++) {
+      const dayStr = String(d).padStart(2, "0");
+      const iso = `${String(bill.bill_month).slice(0, 8)}${dayStr}`;
+      const label = `${dayStr}/${String(m).padStart(2, "0")}`;
+      if (hol.has(iso)) out.push({ label, text: "Holiday" });
+      else out.push({ label, text: `${qtyBy.has(iso) ? qtyBy.get(iso) : defaultQ} L` });
+    }
+    return out;
+  }, [detailed, bill.bill_month, dq, hols, defaultQ]);
+
+  return (
+    <div className="bill-sheet" data-paper={paper}>
+      <div className="c">
+        <div className="name">{business?.business_name || "Dairy"}</div>
+        {business?.address && <div className="small">{business.address}</div>}
+        {business?.phone && <div className="small">Mobile: {business.phone}</div>}
+      </div>
+      <div className="title">MILK BILL / INVOICE</div>
+
+      <div className="row"><span>Bill No: <b>{billNo}</b></span><span>Date: {billDate}</span></div>
+      <div>Billing Period: <b>{monthLabel(bill.bill_month)}</b></div>
+      <div className="sep" />
+      <div>Customer: <b>{customer?.name}</b></div>
+      {customer?.phone && <div>Mobile: {customer.phone}</div>}
+      {address && <div>Address: {address}</div>}
+      <div className="sep" />
+
+      <table className="keep">
+        <thead>
+          <tr><th>Description</th><th className="r">Qty</th><th className="r">Rate</th><th className="r">Amount</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Milk ({Number(bill.milk_days ?? 0)} days)</td>
+            <td className="r">{Number(bill.milk_liters).toFixed(2)} L</td>
+            <td className="r">{money(rate)}</td>
+            <td className="r">{money(bill.milk_amount)}</td>
+          </tr>
+          {(prods as any[]).length > 0
+            ? (prods as any[]).map((p, i) => (
+                <tr key={i}>
+                  <td>{p.products?.name ?? "Product"} <span className="small">({dmy(p.sale_date).slice(0, 5)})</span></td>
+                  <td className="r">{Number(p.quantity)} {p.products?.unit ?? ""}</td>
+                  <td className="r">{money(p.unit_price)}</td>
+                  <td className="r">{money(p.amount)}</td>
+                </tr>
+              ))
+            : Number(bill.product_amount) > 0 && (
+                <tr><td>Additional products</td><td className="r">-</td><td className="r">-</td><td className="r">{money(bill.product_amount)}</td></tr>
+              )}
+          {prevDue > 0 && (
+            <tr><td>Previous outstanding due</td><td className="r">-</td><td className="r">-</td><td className="r">{money(prevDue)}</td></tr>
+          )}
+        </tbody>
+      </table>
+      <div className="sep" />
+      <div className="keep">
+        <div className="row b"><span>Total Payable</span><span>{money(bill.total_amount)}</span></div>
+        <div className="row"><span>Amount Paid</span><span>{money(bill.paid_amount)}</span></div>
+        <div className="row b"><span>Balance Due</span><span>{money(remaining)}</span></div>
+      </div>
+      <div className="sep" />
+
+      <div className="small keep">
+        <div className="b">Delivery summary</div>
+        <div>Default {defaultQ} L/day @ {money(rate)}/L · {Number(bill.milk_days ?? 0)} milk days</div>
+        {(hols as any[]).length > 0 && <div>Holidays ({(hols as any[]).length}): {(hols as any[]).map((h) => dd(h.holiday_date)).join(", ")}</div>}
+        {extra.length > 0 && <div>Extra milk: {extra.map((r) => `${dd(r.entry_date)} (${Number(r.quantity)} L)`).join(", ")}</div>}
+        {reduced.length > 0 && <div>Reduced: {reduced.map((r) => `${dd(r.entry_date)} (${Number(r.quantity)} L)`).join(", ")}</div>}
+      </div>
+
+      {detailed && (
+        <>
+          <div className="dash" />
+          <div className="small">
+            <div className="b">Date-wise milk delivery</div>
+            <div className="days" style={{ ["--cols" as any]: paper === "a4" ? 4 : 2 }}>
+              {days.map((d) => (
+                <div key={d.label} className="row"><span>{d.label}</span><span>{d.text}</span></div>
+              ))}
+            </div>
+          </div>
+          {(pays as any[]).length > 0 && (
+            <>
+              <div className="dash" />
+              <div className="small keep">
+                <div className="b">Payments received</div>
+                {(pays as any[]).map((p) => (
+                  <div key={p.id} className="row"><span>{dmy(p.payment_date)} · {p.method}</span><span>{money(p.amount)}</span></div>
+                ))}
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      <div className="sep" />
+      <div className="small keep">
+        <div className="b">Payment details</div>
+        <div>Pay by: Cash / UPI / PhonePe</div>
+        <div>PhonePe: {PRINT_PHONEPE}</div>
+        <div>Name: {PRINT_PAYEE}</div>
+      </div>
+      <div className="dash" />
+      <div className="c b">Thank you for your business!</div>
+    </div>
+  );
+}
+
+function PrintBillDialog({ data, customer, business, onClose }: any) {
+  const [paper, setPaper] = useState<PaperSize>(() => {
+    try {
+      const v = localStorage.getItem("billPrintPaper");
+      return v === "a4" || v === "58" || v === "80" ? v : "58";
+    } catch {
+      return "58";
+    }
+  });
+  const [detailed, setDetailed] = useState(false);
+  const billId = data?.bill?.id;
+  useEffect(() => { setDetailed(false); }, [billId]);
+
+  function changePaper(p: PaperSize) {
+    setPaper(p);
+    try { localStorage.setItem("billPrintPaper", p); } catch { /* ignore */ }
+  }
+  function doPrint() {
+    const prev = document.title;
+    document.title = `bill-${(customer?.name || "customer").replace(/\s+/g, "_")}-${String(data.bill.bill_month).slice(0, 7)}`;
+    window.print();
+    document.title = prev;
+  }
+
+  if (!data) return null;
+  const sheet = (
+    <BillSheet bill={data.bill} customer={customer} business={business} details={data.details} paper={paper} detailed={detailed} />
+  );
+
+  return (
+    <>
+      <Dialog open onOpenChange={(v) => !v && onClose()}>
+        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader><DialogTitle>Print bill — {customer?.name}</DialogTitle></DialogHeader>
+          <div className="flex flex-wrap items-end gap-4">
+            <div className="space-y-1.5">
+              <Label>Paper size</Label>
+              <select value={paper} onChange={(e) => changePaper(e.target.value as PaperSize)} className="h-10 rounded-md border bg-background px-3 text-sm">
+                <option value="58">Thermal 58 mm</option>
+                <option value="80">Thermal 80 mm</option>
+                <option value="a4">A4</option>
+              </select>
+            </div>
+            <label className="flex items-center gap-2 text-sm min-h-10 cursor-pointer">
+              <input type="checkbox" className="h-4 w-4" checked={detailed} onChange={(e) => setDetailed(e.target.checked)} />
+              Detailed bill (date-wise quantities)
+            </label>
+          </div>
+          <div className="rounded-md border bg-muted/40 p-3 overflow-auto max-h-[55vh]">{sheet}</div>
+          <DialogFooter>
+            <Button variant="outline" onClick={onClose}>Close</Button>
+            <Button onClick={doPrint}><Printer className="h-4 w-4 mr-1.5" />Print</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {createPortal(
+        <div id="bill-print-root">
+          <style>{printCss(paper)}</style>
+          {sheet}
+        </div>,
+        document.body,
+      )}
+    </>
   );
 }
 

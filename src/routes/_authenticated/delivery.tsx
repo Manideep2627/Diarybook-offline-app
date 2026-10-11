@@ -5,9 +5,9 @@ import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Calendar } from "@/components/ui/calendar";
-import { useMemo, useState } from "react";
+import { Search, X, Check } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { todayISO, formatQty, monthKey, toLocalISO } from "@/lib/format";
 import { toast } from "sonner";
 import { invalidateAllAppData } from "@/lib/query-invalidation";
@@ -38,6 +38,39 @@ function DeliveryPage() {
   );
 
   const customer = customers.find((c) => c.id === customerId);
+
+  // Customer search (local filtering only, no extra Supabase queries)
+  const [search, setSearch] = useState<string>("");
+  const [listOpen, setListOpen] = useState<boolean>(false);
+  const searchBoxRef = useRef<HTMLDivElement>(null);
+
+  const filteredCustomers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return customers;
+    const qDigits = q.replace(/\D/g, "");
+    return customers.filter((c) => {
+      const nameMatch = (c.name ?? "").toLowerCase().includes(q);
+      const phoneDigits = String(c.phone ?? "").replace(/\D/g, "");
+      const phoneMatch = qDigits.length > 0 && phoneDigits.includes(qDigits);
+      return nameMatch || phoneMatch;
+    });
+  }, [customers, search]);
+
+  useEffect(() => {
+    if (!listOpen) return;
+    const onOutside = (e: MouseEvent | TouchEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) setListOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setListOpen(false); };
+    document.addEventListener("mousedown", onOutside);
+    document.addEventListener("touchstart", onOutside);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onOutside);
+      document.removeEventListener("touchstart", onOutside);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [listOpen]);
 
   // Load month range
   const monthStart = useMemo(() => new Date(month.getFullYear(), month.getMonth(), 1), [month]);
@@ -102,6 +135,21 @@ function DeliveryPage() {
   const holidayDates = useMemo(() => (holidays as any[]).map((h) => new Date(h.holiday_date + "T00:00:00")), [holidays]);
   const customDates = useMemo(() => Object.keys(qtyMap).filter((d) => !holidaySet.has(d)).map((d) => new Date(d + "T00:00:00")), [qtyMap, holidaySet]);
 
+  // Load the selected customer's saved quantity for the selected date whenever
+  // the customer or date changes (prevents the previous customer's value lingering).
+  useEffect(() => {
+    const e = qtyMap[selectedDate];
+    setQtyInput(e ? String(e.quantity) : "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customerId, selectedDate]);
+
+  function selectCustomer(id: string) {
+    setCustomerId(id);
+    setQtyInput("");
+    setSearch("");
+    setListOpen(false);
+  }
+
   function onSelectDate(d?: Date) {
     if (!d) return;
     const iso = toISO(d);
@@ -114,18 +162,66 @@ function DeliveryPage() {
     <>
       <PageHeader title="Daily Quantity" description="Per-customer daily milk delivery" />
       <PageContent>
-        <Card className="p-4">
+        <Card className="p-4 relative z-20 overflow-visible">
           <div className="grid gap-3 md:grid-cols-2">
             <div className="space-y-1.5">
               <Label>Customer</Label>
-              <Select value={customerId} onValueChange={(v) => { setCustomerId(v); setSelectedDate(todayISO()); setQtyInput(""); }}>
-                <SelectTrigger><SelectValue placeholder="Select customer" /></SelectTrigger>
-                <SelectContent>
-                  {(customers as any[]).map((c) => (
-                    <SelectItem key={c.id} value={c.id}>{c.name}{c.phone ? ` · ${c.phone}` : ""}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <div className="relative" ref={searchBoxRef}>
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
+                <Input
+                  type="text"
+                  inputMode="search"
+                  autoComplete="off"
+                  className="h-11 pl-9 pr-11 text-base"
+                  placeholder="Search customer by name or mobile number..."
+                  value={search}
+                  onFocus={() => setListOpen(true)}
+                  onChange={(e) => { setSearch(e.target.value); setListOpen(true); }}
+                />
+                {search && (
+                  <button
+                    type="button"
+                    aria-label="Clear search"
+                    className="absolute right-1 top-1/2 -translate-y-1/2 h-9 w-9 flex items-center justify-center rounded-md text-muted-foreground hover:bg-muted"
+                    onClick={() => { setSearch(""); setListOpen(true); }}
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
+                {listOpen && (
+                  <div className="absolute left-0 right-0 top-full mt-1 z-50 max-h-64 overflow-y-auto rounded-md border bg-popover text-popover-foreground shadow-lg">
+                    {filteredCustomers.length === 0 ? (
+                      <div className="px-3 py-3 text-sm text-muted-foreground">No customers found</div>
+                    ) : (
+                      filteredCustomers.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          className={`w-full min-h-12 px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-muted active:bg-muted ${c.id === customerId ? "bg-muted" : ""}`}
+                          onClick={() => selectCustomer(c.id)}
+                        >
+                          <span className="min-w-0">
+                            <span className="block font-medium truncate">{c.name}</span>
+                            <span className="block text-xs text-muted-foreground">{c.phone ? c.phone : "No mobile number"}</span>
+                          </span>
+                          {c.id === customerId && <Check className="h-4 w-4 shrink-0" />}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+              {customer && (
+                <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2 min-h-11">
+                  <div className="min-w-0 text-sm">
+                    <span className="font-semibold">{customer.name}</span>
+                    <span className="text-muted-foreground">{customer.phone ? ` · ${customer.phone}` : ""}</span>
+                  </div>
+                  <Button type="button" variant="outline" size="sm" className="h-9" onClick={() => setListOpen(true)}>
+                    Change
+                  </Button>
+                </div>
+              )}
             </div>
             {customer && (
               <div className="text-sm text-muted-foreground self-end">
